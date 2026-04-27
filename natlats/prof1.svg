@@ -1,0 +1,491 @@
+<?xml version="1.0" standalone="no"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg version="1.1" width="1200" height="442" onload="init(evt)" viewBox="0 0 1200 442" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:fg="http://github.com/jonhoo/inferno"><!--Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples.--><!--NOTES: --><defs><linearGradient id="background" y1="0" y2="1" x1="0" x2="0"><stop stop-color="#eeeeee" offset="5%"/><stop stop-color="#eeeeb0" offset="95%"/></linearGradient></defs><style type="text/css">
+text { font-family:monospace; font-size:12px }
+#title { text-anchor:middle; font-size:17px; }
+#matched { text-anchor:end; }
+#search { text-anchor:end; opacity:0.1; cursor:pointer; }
+#search:hover, #search.show { opacity:1; }
+#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+#unzoom { cursor:pointer; }
+#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+.hide { display:none; }
+.parent { opacity:0.5; }
+</style><script type="text/ecmascript"><![CDATA[
+        var nametype = 'Function:';
+        var fontsize = 12;
+        var fontwidth = 0.59;
+        var xpad = 10;
+        var inverted = true;
+        var searchcolor = 'rgb(230,0,230)';
+        var fluiddrawing = true;
+        var truncate_text_right = false;
+    ]]><![CDATA["use strict";
+var details, searchbtn, unzoombtn, matchedtxt, svg, searching, frames, known_font_width;
+function init(evt) {
+    details = document.getElementById("details").firstChild;
+    searchbtn = document.getElementById("search");
+    unzoombtn = document.getElementById("unzoom");
+    matchedtxt = document.getElementById("matched");
+    svg = document.getElementsByTagName("svg")[0];
+    frames = document.getElementById("frames");
+    known_font_width = get_monospace_width(frames);
+    total_samples = parseInt(frames.attributes.total_samples.value);
+    searching = 0;
+
+    // Use GET parameters to restore a flamegraph's state.
+    var restore_state = function() {
+        var params = get_params();
+        if (params.x && params.y)
+            zoom(find_group(document.querySelector('[*|x="' + params.x + '"][y="' + params.y + '"]')));
+        if (params.s)
+            search(params.s);
+    };
+
+    if (fluiddrawing) {
+        // Make width dynamic so the SVG fits its parent's width.
+        svg.removeAttribute("width");
+        // Edge requires us to have a viewBox that gets updated with size changes.
+        var isEdge = /Edge\/\d./i.test(navigator.userAgent);
+        if (!isEdge) {
+            svg.removeAttribute("viewBox");
+        }
+        var update_for_width_change = function() {
+            if (isEdge) {
+                svg.attributes.viewBox.value = "0 0 " + svg.width.baseVal.value + " " + svg.height.baseVal.value;
+            }
+
+            // Keep consistent padding on left and right of frames container.
+            frames.attributes.width.value = svg.width.baseVal.value - xpad * 2;
+
+            // Text truncation needs to be adjusted for the current width.
+            update_text_for_elements(frames.children);
+
+            // Keep search elements at a fixed distance from right edge.
+            var svgWidth = svg.width.baseVal.value;
+            searchbtn.attributes.x.value = svgWidth - xpad;
+            matchedtxt.attributes.x.value = svgWidth - xpad;
+        };
+        window.addEventListener('resize', function() {
+            update_for_width_change();
+        });
+        // This needs to be done asynchronously for Safari to work.
+        setTimeout(function() {
+            unzoom();
+            update_for_width_change();
+            restore_state();
+        }, 0);
+    } else {
+        restore_state();
+    }
+}
+// event listeners
+window.addEventListener("click", function(e) {
+    var target = find_group(e.target);
+    if (target) {
+        if (target.nodeName == "a") {
+            if (e.ctrlKey === false) return;
+            e.preventDefault();
+        }
+        if (target.classList.contains("parent")) unzoom();
+        zoom(target);
+
+        // set parameters for zoom state
+        var el = target.querySelector("rect");
+        if (el && el.attributes && el.attributes.y && el.attributes["fg:x"]) {
+            var params = get_params()
+            params.x = el.attributes["fg:x"].value;
+            params.y = el.attributes.y.value;
+            history.replaceState(null, null, parse_params(params));
+        }
+    }
+    else if (e.target.id == "unzoom") {
+        unzoom();
+
+        // remove zoom state
+        var params = get_params();
+        if (params.x) delete params.x;
+        if (params.y) delete params.y;
+        history.replaceState(null, null, parse_params(params));
+    }
+    else if (e.target.id == "search") search_prompt();
+}, false)
+// mouse-over for info
+// show
+window.addEventListener("mouseover", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = nametype + " " + g_to_text(target);
+}, false)
+// clear
+window.addEventListener("mouseout", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = ' ';
+}, false)
+// ctrl-F for search
+window.addEventListener("keydown",function (e) {
+    if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+        e.preventDefault();
+        search_prompt();
+    }
+}, false)
+// functions
+function get_params() {
+    var params = {};
+    var paramsarr = window.location.search.substr(1).split('&');
+    for (var i = 0; i < paramsarr.length; ++i) {
+        var tmp = paramsarr[i].split("=");
+        if (!tmp[0] || !tmp[1]) continue;
+        params[tmp[0]]  = decodeURIComponent(tmp[1]);
+    }
+    return params;
+}
+function parse_params(params) {
+    var uri = "?";
+    for (var key in params) {
+        uri += key + '=' + encodeURIComponent(params[key]) + '&';
+    }
+    if (uri.slice(-1) == "&")
+        uri = uri.substring(0, uri.length - 1);
+    if (uri == '?')
+        uri = window.location.href.split('?')[0];
+    return uri;
+}
+function find_child(node, selector) {
+    var children = node.querySelectorAll(selector);
+    if (children.length) return children[0];
+    return;
+}
+function find_group(node) {
+    var parent = node.parentElement;
+    if (!parent) return;
+    if (parent.id == "frames") return node;
+    return find_group(parent);
+}
+function orig_save(e, attr, val) {
+    if (e.attributes["fg:orig_" + attr] != undefined) return;
+    if (e.attributes[attr] == undefined) return;
+    if (val == undefined) val = e.attributes[attr].value;
+    e.setAttribute("fg:orig_" + attr, val);
+}
+function orig_load(e, attr) {
+    if (e.attributes["fg:orig_"+attr] == undefined) return;
+    e.attributes[attr].value = e.attributes["fg:orig_" + attr].value;
+    e.removeAttribute("fg:orig_" + attr);
+}
+function g_to_text(e) {
+    var text = find_child(e, "title").firstChild.nodeValue;
+    return (text)
+}
+function g_to_func(e) {
+    var func = g_to_text(e);
+    // if there's any manipulation we want to do to the function
+    // name before it's searched, do it here before returning.
+    return (func);
+}
+function get_monospace_width(frames) {
+    // Given the id="frames" element, return the width of text characters if
+    // this is a monospace font, otherwise return 0.
+    text = find_child(frames.children[0], "text");
+    originalContent = text.textContent;
+    text.textContent = "!";
+    bangWidth = text.getComputedTextLength();
+    text.textContent = "W";
+    wWidth = text.getComputedTextLength();
+    text.textContent = originalContent;
+    if (bangWidth === wWidth) {
+        return bangWidth;
+    } else {
+        return 0;
+    }
+}
+function update_text_for_elements(elements) {
+    // In order to render quickly in the browser, you want to do one pass of
+    // reading attributes, and one pass of mutating attributes. See
+    // https://web.dev/avoid-large-complex-layouts-and-layout-thrashing/ for details.
+
+    // Fall back to inefficient calculation, if we're variable-width font.
+    // TODO This should be optimized somehow too.
+    if (known_font_width === 0) {
+        for (var i = 0; i < elements.length; i++) {
+            update_text(elements[i]);
+        }
+        return;
+    }
+
+    var textElemNewAttributes = [];
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var r = find_child(e, "rect");
+        var t = find_child(e, "text");
+        var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+        var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+        var newX = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+        // Smaller than this size won't fit anything
+        if (w < 2 * known_font_width) {
+            textElemNewAttributes.push([newX, ""]);
+            continue;
+        }
+
+        // Fit in full text width
+        if (txt.length * known_font_width < w) {
+            textElemNewAttributes.push([newX, txt]);
+            continue;
+        }
+
+        var substringLength = Math.floor(w / known_font_width) - 2;
+        if (truncate_text_right) {
+            // Truncate the right side of the text.
+            textElemNewAttributes.push([newX, txt.substring(0, substringLength) + ".."]);
+            continue;
+        } else {
+            // Truncate the left side of the text.
+            textElemNewAttributes.push([newX, ".." + txt.substring(txt.length - substringLength, txt.length)]);
+            continue;
+        }
+    }
+
+    console.assert(textElemNewAttributes.length === elements.length, "Resize failed, please file a bug at https://github.com/jonhoo/inferno/");
+
+    // Now that we know new textContent, set it all in one go so we don't refresh a bazillion times.
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var values = textElemNewAttributes[i];
+        var t = find_child(e, "text");
+        t.attributes.x.value = values[0];
+        t.textContent = values[1];
+    }
+}
+
+function update_text(e) {
+    var r = find_child(e, "rect");
+    var t = find_child(e, "text");
+    var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+    var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+    t.attributes.x.value = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+    // Smaller than this size won't fit anything
+    if (w < 2 * fontsize * fontwidth) {
+        t.textContent = "";
+        return;
+    }
+    t.textContent = txt;
+    // Fit in full text width
+    if (t.getComputedTextLength() < w)
+        return;
+    if (truncate_text_right) {
+        // Truncate the right side of the text.
+        for (var x = txt.length - 2; x > 0; x--) {
+            if (t.getSubStringLength(0, x + 2) <= w) {
+                t.textContent = txt.substring(0, x) + "..";
+                return;
+            }
+        }
+    } else {
+        // Truncate the left side of the text.
+        for (var x = 2; x < txt.length; x++) {
+            if (t.getSubStringLength(x - 2, txt.length) <= w) {
+                t.textContent = ".." + txt.substring(x, txt.length);
+                return;
+            }
+        }
+    }
+    t.textContent = "";
+}
+// zoom
+function zoom_reset(e) {
+    if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * parseInt(e.attributes["fg:x"].value) / total_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / total_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_reset(c[i]);
+    }
+}
+function zoom_child(e, x, zoomed_width_samples) {
+    if (e.tagName == "text") {
+        var parent_x = parseFloat(find_child(e.parentNode, "rect[x]").attributes.x.value);
+        e.attributes.x.value = format_percent(parent_x + (100 * 3 / frames.attributes.width.value));
+    } else if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * (parseInt(e.attributes["fg:x"].value) - x) / zoomed_width_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / zoomed_width_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_child(c[i], x, zoomed_width_samples);
+    }
+}
+function zoom_parent(e) {
+    if (e.attributes) {
+        if (e.attributes.x != undefined) {
+            e.attributes.x.value = "0.0%";
+        }
+        if (e.attributes.width != undefined) {
+            e.attributes.width.value = "100.0%";
+        }
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_parent(c[i]);
+    }
+}
+function zoom(node) {
+    var attr = find_child(node, "rect").attributes;
+    var width = parseInt(attr["fg:w"].value);
+    var xmin = parseInt(attr["fg:x"].value);
+    var xmax = xmin + width;
+    var ymin = parseFloat(attr.y.value);
+    unzoombtn.classList.remove("hide");
+    var el = frames.children;
+    var to_update_text = [];
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        var a = find_child(e, "rect").attributes;
+        var ex = parseInt(a["fg:x"].value);
+        var ew = parseInt(a["fg:w"].value);
+        // Is it an ancestor
+        if (!inverted) {
+            var upstack = parseFloat(a.y.value) > ymin;
+        } else {
+            var upstack = parseFloat(a.y.value) < ymin;
+        }
+        if (upstack) {
+            // Direct ancestor
+            if (ex <= xmin && (ex+ew) >= xmax) {
+                e.classList.add("parent");
+                zoom_parent(e);
+                to_update_text.push(e);
+            }
+            // not in current path
+            else
+                e.classList.add("hide");
+        }
+        // Children maybe
+        else {
+            // no common path
+            if (ex < xmin || ex >= xmax) {
+                e.classList.add("hide");
+            }
+            else {
+                zoom_child(e, xmin, width);
+                to_update_text.push(e);
+            }
+        }
+    }
+    update_text_for_elements(to_update_text);
+}
+function unzoom() {
+    unzoombtn.classList.add("hide");
+    var el = frames.children;
+    for(var i = 0; i < el.length; i++) {
+        el[i].classList.remove("parent");
+        el[i].classList.remove("hide");
+        zoom_reset(el[i]);
+    }
+    update_text_for_elements(el);
+}
+// search
+function reset_search() {
+    var el = document.querySelectorAll("#frames rect");
+    for (var i = 0; i < el.length; i++) {
+        orig_load(el[i], "fill")
+    }
+    var params = get_params();
+    delete params.s;
+    history.replaceState(null, null, parse_params(params));
+}
+function search_prompt() {
+    if (!searching) {
+        var term = prompt("Enter a search term (regexp " +
+            "allowed, eg: ^ext4_)", "");
+        if (term != null) {
+            search(term)
+        }
+    } else {
+        reset_search();
+        searching = 0;
+        searchbtn.classList.remove("show");
+        searchbtn.firstChild.nodeValue = "Search"
+        matchedtxt.classList.add("hide");
+        matchedtxt.firstChild.nodeValue = ""
+    }
+}
+function search(term) {
+    var re = new RegExp(term);
+    var el = frames.children;
+    var matches = new Object();
+    var maxwidth = 0;
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        // Skip over frames which are either not visible, or below the zoomed-to frame
+        if (e.classList.contains("hide") || e.classList.contains("parent")) {
+            continue;
+        }
+        var func = g_to_func(e);
+        var rect = find_child(e, "rect");
+        if (func == null || rect == null)
+            continue;
+        // Save max width. Only works as we have a root frame
+        var w = parseInt(rect.attributes["fg:w"].value);
+        if (w > maxwidth)
+            maxwidth = w;
+        if (func.match(re)) {
+            // highlight
+            var x = parseInt(rect.attributes["fg:x"].value);
+            orig_save(rect, "fill");
+            rect.attributes.fill.value = searchcolor;
+            // remember matches
+            if (matches[x] == undefined) {
+                matches[x] = w;
+            } else {
+                if (w > matches[x]) {
+                    // overwrite with parent
+                    matches[x] = w;
+                }
+            }
+            searching = 1;
+        }
+    }
+    if (!searching)
+        return;
+    var params = get_params();
+    params.s = term;
+    history.replaceState(null, null, parse_params(params));
+
+    searchbtn.classList.add("show");
+    searchbtn.firstChild.nodeValue = "Reset Search";
+    // calculate percent matched, excluding vertical overlap
+    var count = 0;
+    var lastx = -1;
+    var lastw = 0;
+    var keys = Array();
+    for (k in matches) {
+        if (matches.hasOwnProperty(k))
+            keys.push(k);
+    }
+    // sort the matched frames by their x location
+    // ascending, then width descending
+    keys.sort(function(a, b){
+        return a - b;
+    });
+    // Step through frames saving only the biggest bottom-up frames
+    // thanks to the sort order. This relies on the tree property
+    // where children are always smaller than their parents.
+    for (var k in keys) {
+        var x = parseInt(keys[k]);
+        var w = matches[keys[k]];
+        if (x >= lastx + lastw) {
+            count += w;
+            lastx = x;
+            lastw = w;
+        }
+    }
+    // display matched percent
+    matchedtxt.classList.remove("hide");
+    var pct = 100 * count / maxwidth;
+    if (pct != 100) pct = pct.toFixed(1);
+    matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+}
+function format_percent(n) {
+    return n.toFixed(4) + "%";
+}
+]]></script><rect x="0" y="0" width="100%" height="442" fill="url(#background)"/><text id="title" fill="rgb(0,0,0)" x="50.0000%" y="24.00">py-spy record -o profile.svg --subprocesses -- uv run python main.py</text><text id="details" fill="rgb(0,0,0)" x="10" y="40.00"> </text><text id="unzoom" class="hide" fill="rgb(0,0,0)" x="10" y="24.00">Reset Zoom</text><text id="search" fill="rgb(0,0,0)" x="1190" y="24.00">Search</text><text id="matched" fill="rgb(0,0,0)" x="1190" y="431.00"> </text><svg id="frames" x="10" width="1180" total_samples="5970"><g><title>&lt;module&gt; (scipy/optimize/__init__.py:435) (6 samples, 0.10%)</title><rect x="0.1005%" y="292" width="0.1005%" height="15" fill="rgb(227,0,7)" fg:x="6" fg:w="6"/><text x="0.3505%" y="302.50"></text></g><g><title>_find_and_load (&lt;frozen importlib._bootstrap&gt;:1360) (6 samples, 0.10%)</title><rect x="0.1005%" y="308" width="0.1005%" height="15" fill="rgb(217,0,24)" fg:x="6" fg:w="6"/><text x="0.3505%" y="318.50"></text></g><g><title>_find_and_load_unlocked (&lt;frozen importlib._bootstrap&gt;:1331) (6 samples, 0.10%)</title><rect x="0.1005%" y="324" width="0.1005%" height="15" fill="rgb(221,193,54)" fg:x="6" fg:w="6"/><text x="0.3505%" y="334.50"></text></g><g><title>_load_unlocked (&lt;frozen importlib._bootstrap&gt;:935) (6 samples, 0.10%)</title><rect x="0.1005%" y="340" width="0.1005%" height="15" fill="rgb(248,212,6)" fg:x="6" fg:w="6"/><text x="0.3505%" y="350.50"></text></g><g><title>exec_module (&lt;frozen importlib._bootstrap_external&gt;:1026) (6 samples, 0.10%)</title><rect x="0.1005%" y="356" width="0.1005%" height="15" fill="rgb(208,68,35)" fg:x="6" fg:w="6"/><text x="0.3505%" y="366.50"></text></g><g><title>_call_with_frames_removed (&lt;frozen importlib._bootstrap&gt;:488) (6 samples, 0.10%)</title><rect x="0.1005%" y="372" width="0.1005%" height="15" fill="rgb(232,128,0)" fg:x="6" fg:w="6"/><text x="0.3505%" y="382.50"></text></g><g><title>max_err_ratio (main.py:131) (9 samples, 0.15%)</title><rect x="0.0670%" y="148" width="0.1508%" height="15" fill="rgb(207,160,47)" fg:x="4" fg:w="9"/><text x="0.3170%" y="158.50"></text></g><g><title>__getattr__ (scipy/__init__.py:131) (9 samples, 0.15%)</title><rect x="0.0670%" y="164" width="0.1508%" height="15" fill="rgb(228,23,34)" fg:x="4" fg:w="9"/><text x="0.3170%" y="174.50"></text></g><g><title>import_module (importlib/__init__.py:88) (9 samples, 0.15%)</title><rect x="0.0670%" y="180" width="0.1508%" height="15" fill="rgb(218,30,26)" fg:x="4" fg:w="9"/><text x="0.3170%" y="190.50"></text></g><g><title>_gcd_import (&lt;frozen importlib._bootstrap&gt;:1387) (9 samples, 0.15%)</title><rect x="0.0670%" y="196" width="0.1508%" height="15" fill="rgb(220,122,19)" fg:x="4" fg:w="9"/><text x="0.3170%" y="206.50"></text></g><g><title>_find_and_load (&lt;frozen importlib._bootstrap&gt;:1360) (9 samples, 0.15%)</title><rect x="0.0670%" y="212" width="0.1508%" height="15" fill="rgb(250,228,42)" fg:x="4" fg:w="9"/><text x="0.3170%" y="222.50"></text></g><g><title>_find_and_load_unlocked (&lt;frozen importlib._bootstrap&gt;:1331) (9 samples, 0.15%)</title><rect x="0.0670%" y="228" width="0.1508%" height="15" fill="rgb(240,193,28)" fg:x="4" fg:w="9"/><text x="0.3170%" y="238.50"></text></g><g><title>_load_unlocked (&lt;frozen importlib._bootstrap&gt;:935) (9 samples, 0.15%)</title><rect x="0.0670%" y="244" width="0.1508%" height="15" fill="rgb(216,20,37)" fg:x="4" fg:w="9"/><text x="0.3170%" y="254.50"></text></g><g><title>exec_module (&lt;frozen importlib._bootstrap_external&gt;:1026) (9 samples, 0.15%)</title><rect x="0.0670%" y="260" width="0.1508%" height="15" fill="rgb(206,188,39)" fg:x="4" fg:w="9"/><text x="0.3170%" y="270.50"></text></g><g><title>_call_with_frames_removed (&lt;frozen importlib._bootstrap&gt;:488) (9 samples, 0.15%)</title><rect x="0.0670%" y="276" width="0.1508%" height="15" fill="rgb(217,207,13)" fg:x="4" fg:w="9"/><text x="0.3170%" y="286.50"></text></g><g><title>err_ratio (main.py:106) (8 samples, 0.13%)</title><rect x="0.2178%" y="276" width="0.1340%" height="15" fill="rgb(231,73,38)" fg:x="13" fg:w="8"/><text x="0.4678%" y="286.50"></text></g><g><title>dagjs (main.py:101) (8 samples, 0.13%)</title><rect x="0.2178%" y="292" width="0.1340%" height="15" fill="rgb(225,20,46)" fg:x="13" fg:w="8"/><text x="0.4678%" y="302.50"></text></g><g><title>dag_distro (main.py:57) (6 samples, 0.10%)</title><rect x="0.4188%" y="308" width="0.1005%" height="15" fill="rgb(210,31,41)" fg:x="25" fg:w="6"/><text x="0.6688%" y="318.50"></text></g><g><title>err_ratio (main.py:109) (12 samples, 0.20%)</title><rect x="0.3518%" y="276" width="0.2010%" height="15" fill="rgb(221,200,47)" fg:x="21" fg:w="12"/><text x="0.6018%" y="286.50"></text></g><g><title>dagjs (main.py:101) (12 samples, 0.20%)</title><rect x="0.3518%" y="292" width="0.2010%" height="15" fill="rgb(226,26,5)" fg:x="21" fg:w="12"/><text x="0.6018%" y="302.50"></text></g><g><title>__init__ (scipy/optimize/_differentiable_functions.py:283) (25 samples, 0.42%)</title><rect x="0.2178%" y="212" width="0.4188%" height="15" fill="rgb(249,33,26)" fg:x="13" fg:w="25"/><text x="0.4678%" y="222.50"></text></g><g><title>_update_fun (scipy/optimize/_differentiable_functions.py:362) (25 samples, 0.42%)</title><rect x="0.2178%" y="228" width="0.4188%" height="15" fill="rgb(235,183,28)" fg:x="13" fg:w="25"/><text x="0.4678%" y="238.50"></text></g><g><title>__call__ (scipy/_lib/_util.py:603) (25 samples, 0.42%)</title><rect x="0.2178%" y="244" width="0.4188%" height="15" fill="rgb(221,5,38)" fg:x="13" fg:w="25"/><text x="0.4678%" y="254.50"></text></g><g><title>obj (main.py:125) (25 samples, 0.42%)</title><rect x="0.2178%" y="260" width="0.4188%" height="15" fill="rgb(247,18,42)" fg:x="13" fg:w="25"/><text x="0.4678%" y="270.50"></text></g><g><title>dag_distro (main.py:56) (54 samples, 0.90%)</title><rect x="0.7873%" y="372" width="0.9045%" height="15" fill="rgb(241,131,45)" fg:x="47" fg:w="54"/><text x="1.0373%" y="382.50"></text></g><g><title>marg (main.py:42) (6 samples, 0.10%)</title><rect x="2.1776%" y="388" width="0.1005%" height="15" fill="rgb(249,31,29)" fg:x="130" fg:w="6"/><text x="2.4276%" y="398.50"></text></g><g><title>marg (main.py:43) (7 samples, 0.12%)</title><rect x="2.2781%" y="388" width="0.1173%" height="15" fill="rgb(225,111,53)" fg:x="136" fg:w="7"/><text x="2.5281%" y="398.50"></text></g><g><title>dag_distro (main.py:57) (79 samples, 1.32%)</title><rect x="1.6918%" y="372" width="1.3233%" height="15" fill="rgb(238,160,17)" fg:x="101" fg:w="79"/><text x="1.9418%" y="382.50"></text></g><g><title>marg (main.py:45) (37 samples, 0.62%)</title><rect x="2.3953%" y="388" width="0.6198%" height="15" fill="rgb(214,148,48)" fg:x="143" fg:w="37"/><text x="2.6453%" y="398.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (24 samples, 0.40%)</title><rect x="2.6131%" y="404" width="0.4020%" height="15" fill="rgb(232,36,49)" fg:x="156" fg:w="24"/><text x="2.8631%" y="414.50"></text></g><g><title>dag_distro (main.py:58) (20 samples, 0.34%)</title><rect x="3.0151%" y="372" width="0.3350%" height="15" fill="rgb(209,103,24)" fg:x="180" fg:w="20"/><text x="3.2651%" y="382.50"></text></g><g><title>marg (main.py:45) (14 samples, 0.23%)</title><rect x="3.1156%" y="388" width="0.2345%" height="15" fill="rgb(229,88,8)" fg:x="186" fg:w="14"/><text x="3.3656%" y="398.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (12 samples, 0.20%)</title><rect x="3.1491%" y="404" width="0.2010%" height="15" fill="rgb(213,181,19)" fg:x="188" fg:w="12"/><text x="3.3991%" y="414.50"></text></g><g><title>err_ratio (main.py:106) (172 samples, 2.88%)</title><rect x="0.6365%" y="340" width="2.8811%" height="15" fill="rgb(254,191,54)" fg:x="38" fg:w="172"/><text x="0.8865%" y="350.50">er..</text></g><g><title>dagjs (main.py:101) (172 samples, 2.88%)</title><rect x="0.6365%" y="356" width="2.8811%" height="15" fill="rgb(241,83,37)" fg:x="38" fg:w="172"/><text x="0.8865%" y="366.50">da..</text></g><g><title>dag_distro (main.py:56) (27 samples, 0.45%)</title><rect x="3.6181%" y="372" width="0.4523%" height="15" fill="rgb(233,36,39)" fg:x="216" fg:w="27"/><text x="3.8681%" y="382.50"></text></g><g><title>marg (main.py:43) (9 samples, 0.15%)</title><rect x="4.6734%" y="388" width="0.1508%" height="15" fill="rgb(226,3,54)" fg:x="279" fg:w="9"/><text x="4.9234%" y="398.50"></text></g><g><title>dag_distro (main.py:57) (79 samples, 1.32%)</title><rect x="4.0704%" y="372" width="1.3233%" height="15" fill="rgb(245,192,40)" fg:x="243" fg:w="79"/><text x="4.3204%" y="382.50"></text></g><g><title>marg (main.py:45) (33 samples, 0.55%)</title><rect x="4.8409%" y="388" width="0.5528%" height="15" fill="rgb(238,167,29)" fg:x="289" fg:w="33"/><text x="5.0909%" y="398.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (27 samples, 0.45%)</title><rect x="4.9414%" y="404" width="0.4523%" height="15" fill="rgb(232,182,51)" fg:x="295" fg:w="27"/><text x="5.1914%" y="414.50"></text></g><g><title>dag_distro (main.py:58) (24 samples, 0.40%)</title><rect x="5.3936%" y="372" width="0.4020%" height="15" fill="rgb(231,60,39)" fg:x="322" fg:w="24"/><text x="5.6436%" y="382.50"></text></g><g><title>marg (main.py:45) (15 samples, 0.25%)</title><rect x="5.5444%" y="388" width="0.2513%" height="15" fill="rgb(208,69,12)" fg:x="331" fg:w="15"/><text x="5.7944%" y="398.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (15 samples, 0.25%)</title><rect x="5.5444%" y="404" width="0.2513%" height="15" fill="rgb(235,93,37)" fg:x="331" fg:w="15"/><text x="5.7944%" y="414.50"></text></g><g><title>err_ratio (main.py:109) (145 samples, 2.43%)</title><rect x="3.5176%" y="340" width="2.4288%" height="15" fill="rgb(213,116,39)" fg:x="210" fg:w="145"/><text x="3.7676%" y="350.50">er..</text></g><g><title>dagjs (main.py:101) (145 samples, 2.43%)</title><rect x="3.5176%" y="356" width="2.4288%" height="15" fill="rgb(222,207,29)" fg:x="210" fg:w="145"/><text x="3.7676%" y="366.50">da..</text></g><g><title>dag_distro (main.py:56) (22 samples, 0.37%)</title><rect x="6.0302%" y="372" width="0.3685%" height="15" fill="rgb(206,96,30)" fg:x="360" fg:w="22"/><text x="6.2802%" y="382.50"></text></g><g><title>marg (main.py:43) (6 samples, 0.10%)</title><rect x="6.5829%" y="388" width="0.1005%" height="15" fill="rgb(218,138,4)" fg:x="393" fg:w="6"/><text x="6.8329%" y="398.50"></text></g><g><title>dag_distro (main.py:57) (32 samples, 0.54%)</title><rect x="6.3987%" y="372" width="0.5360%" height="15" fill="rgb(250,191,14)" fg:x="382" fg:w="32"/><text x="6.6487%" y="382.50"></text></g><g><title>marg (main.py:45) (15 samples, 0.25%)</title><rect x="6.6834%" y="388" width="0.2513%" height="15" fill="rgb(239,60,40)" fg:x="399" fg:w="15"/><text x="6.9334%" y="398.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (9 samples, 0.15%)</title><rect x="6.7839%" y="404" width="0.1508%" height="15" fill="rgb(206,27,48)" fg:x="405" fg:w="9"/><text x="7.0339%" y="414.50"></text></g><g><title>dag_distro (main.py:58) (15 samples, 0.25%)</title><rect x="6.9347%" y="372" width="0.2513%" height="15" fill="rgb(225,35,8)" fg:x="414" fg:w="15"/><text x="7.1847%" y="382.50"></text></g><g><title>marg (main.py:45) (9 samples, 0.15%)</title><rect x="7.0352%" y="388" width="0.1508%" height="15" fill="rgb(250,213,24)" fg:x="420" fg:w="9"/><text x="7.2852%" y="398.50"></text></g><g><title>_minimize_slsqp (scipy/optimize/_slsqp_py.py:423) (423 samples, 7.09%)</title><rect x="0.2178%" y="180" width="7.0854%" height="15" fill="rgb(247,123,22)" fg:x="13" fg:w="423"/><text x="0.4678%" y="190.50">_minimize_..</text></g><g><title>_prepare_scalar_function (scipy/optimize/_optimize.py:310) (423 samples, 7.09%)</title><rect x="0.2178%" y="196" width="7.0854%" height="15" fill="rgb(231,138,38)" fg:x="13" fg:w="423"/><text x="0.4678%" y="206.50">_prepare_s..</text></g><g><title>__init__ (scipy/optimize/_differentiable_functions.py:292) (398 samples, 6.67%)</title><rect x="0.6365%" y="212" width="6.6667%" height="15" fill="rgb(231,145,46)" fg:x="38" fg:w="398"/><text x="0.8865%" y="222.50">__init__ ..</text></g><g><title>_update_grad (scipy/optimize/_differentiable_functions.py:375) (398 samples, 6.67%)</title><rect x="0.6365%" y="228" width="6.6667%" height="15" fill="rgb(251,118,11)" fg:x="38" fg:w="398"/><text x="0.8865%" y="238.50">_update_g..</text></g><g><title>__call__ (scipy/optimize/_differentiable_functions.py:41) (398 samples, 6.67%)</title><rect x="0.6365%" y="244" width="6.6667%" height="15" fill="rgb(217,147,25)" fg:x="38" fg:w="398"/><text x="0.8865%" y="254.50">__call__ ..</text></g><g><title>approx_derivative (scipy/optimize/_numdiff.py:595) (398 samples, 6.67%)</title><rect x="0.6365%" y="260" width="6.6667%" height="15" fill="rgb(247,81,37)" fg:x="38" fg:w="398"/><text x="0.8865%" y="270.50">approx_de..</text></g><g><title>_dense_difference (scipy/optimize/_numdiff.py:686) (398 samples, 6.67%)</title><rect x="0.6365%" y="276" width="6.6667%" height="15" fill="rgb(209,12,38)" fg:x="38" fg:w="398"/><text x="0.8865%" y="286.50">_dense_di..</text></g><g><title>__call__ (scipy/optimize/_numdiff.py:879) (398 samples, 6.67%)</title><rect x="0.6365%" y="292" width="6.6667%" height="15" fill="rgb(227,1,9)" fg:x="38" fg:w="398"/><text x="0.8865%" y="302.50">__call__ ..</text></g><g><title>__call__ (scipy/_lib/_util.py:603) (398 samples, 6.67%)</title><rect x="0.6365%" y="308" width="6.6667%" height="15" fill="rgb(248,47,43)" fg:x="38" fg:w="398"/><text x="0.8865%" y="318.50">__call__ ..</text></g><g><title>obj (main.py:125) (398 samples, 6.67%)</title><rect x="0.6365%" y="324" width="6.6667%" height="15" fill="rgb(221,10,30)" fg:x="38" fg:w="398"/><text x="0.8865%" y="334.50">obj (main..</text></g><g><title>err_ratio (main.py:111) (81 samples, 1.36%)</title><rect x="5.9464%" y="340" width="1.3568%" height="15" fill="rgb(210,229,1)" fg:x="355" fg:w="81"/><text x="6.1964%" y="350.50"></text></g><g><title>dagjs (main.py:101) (81 samples, 1.36%)</title><rect x="5.9464%" y="356" width="1.3568%" height="15" fill="rgb(222,148,37)" fg:x="355" fg:w="81"/><text x="6.1964%" y="366.50"></text></g><g><title>dag_distro (main.py:51) (6 samples, 0.10%)</title><rect x="7.4707%" y="292" width="0.1005%" height="15" fill="rgb(234,67,33)" fg:x="446" fg:w="6"/><text x="7.7207%" y="302.50"></text></g><g><title>dag_distro (main.py:56) (89 samples, 1.49%)</title><rect x="7.5712%" y="292" width="1.4908%" height="15" fill="rgb(247,98,35)" fg:x="452" fg:w="89"/><text x="7.8212%" y="302.50"></text></g><g><title>marg (main.py:42) (14 samples, 0.23%)</title><rect x="9.9330%" y="308" width="0.2345%" height="15" fill="rgb(247,138,52)" fg:x="593" fg:w="14"/><text x="10.1830%" y="318.50"></text></g><g><title>marg (main.py:43) (11 samples, 0.18%)</title><rect x="10.1675%" y="308" width="0.1843%" height="15" fill="rgb(213,79,30)" fg:x="607" fg:w="11"/><text x="10.4175%" y="318.50"></text></g><g><title>dag_distro (main.py:57) (139 samples, 2.33%)</title><rect x="9.0620%" y="292" width="2.3283%" height="15" fill="rgb(246,177,23)" fg:x="541" fg:w="139"/><text x="9.3120%" y="302.50">d..</text></g><g><title>marg (main.py:45) (62 samples, 1.04%)</title><rect x="10.3518%" y="308" width="1.0385%" height="15" fill="rgb(230,62,27)" fg:x="618" fg:w="62"/><text x="10.6018%" y="318.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (51 samples, 0.85%)</title><rect x="10.5360%" y="324" width="0.8543%" height="15" fill="rgb(216,154,8)" fg:x="629" fg:w="51"/><text x="10.7860%" y="334.50"></text></g><g><title>marg (main.py:42) (7 samples, 0.12%)</title><rect x="11.5243%" y="308" width="0.1173%" height="15" fill="rgb(244,35,45)" fg:x="688" fg:w="7"/><text x="11.7743%" y="318.50"></text></g><g><title>dag_distro (main.py:58) (59 samples, 0.99%)</title><rect x="11.3903%" y="292" width="0.9883%" height="15" fill="rgb(251,115,12)" fg:x="680" fg:w="59"/><text x="11.6403%" y="302.50"></text></g><g><title>marg (main.py:45) (39 samples, 0.65%)</title><rect x="11.7253%" y="308" width="0.6533%" height="15" fill="rgb(240,54,50)" fg:x="700" fg:w="39"/><text x="11.9753%" y="318.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (30 samples, 0.50%)</title><rect x="11.8760%" y="324" width="0.5025%" height="15" fill="rgb(233,84,52)" fg:x="709" fg:w="30"/><text x="12.1260%" y="334.50"></text></g><g><title>js (main.py:83) (7 samples, 0.12%)</title><rect x="12.5628%" y="292" width="0.1173%" height="15" fill="rgb(207,117,47)" fg:x="750" fg:w="7"/><text x="12.8128%" y="302.50"></text></g><g><title>err_ratio (main.py:106) (328 samples, 5.49%)</title><rect x="7.3534%" y="260" width="5.4941%" height="15" fill="rgb(249,43,39)" fg:x="439" fg:w="328"/><text x="7.6034%" y="270.50">err_rat..</text></g><g><title>dagjs (main.py:101) (327 samples, 5.48%)</title><rect x="7.3702%" y="276" width="5.4774%" height="15" fill="rgb(209,38,44)" fg:x="440" fg:w="327"/><text x="7.6202%" y="286.50">dagjs (..</text></g><g><title>js (main.py:89) (7 samples, 0.12%)</title><rect x="12.7303%" y="292" width="0.1173%" height="15" fill="rgb(236,212,23)" fg:x="760" fg:w="7"/><text x="12.9803%" y="302.50"></text></g><g><title>dag_distro (main.py:49) (6 samples, 0.10%)</title><rect x="12.9146%" y="292" width="0.1005%" height="15" fill="rgb(242,79,21)" fg:x="771" fg:w="6"/><text x="13.1646%" y="302.50"></text></g><g><title>dag_distro (main.py:56) (78 samples, 1.31%)</title><rect x="13.0486%" y="292" width="1.3065%" height="15" fill="rgb(211,96,35)" fg:x="779" fg:w="78"/><text x="13.2986%" y="302.50"></text></g><g><title>marg (main.py:43) (16 samples, 0.27%)</title><rect x="15.1759%" y="308" width="0.2680%" height="15" fill="rgb(253,215,40)" fg:x="906" fg:w="16"/><text x="15.4259%" y="318.50"></text></g><g><title>dag_distro (main.py:57) (146 samples, 2.45%)</title><rect x="14.3551%" y="292" width="2.4456%" height="15" fill="rgb(211,81,21)" fg:x="857" fg:w="146"/><text x="14.6051%" y="302.50">da..</text></g><g><title>marg (main.py:45) (80 samples, 1.34%)</title><rect x="15.4606%" y="308" width="1.3400%" height="15" fill="rgb(208,190,38)" fg:x="923" fg:w="80"/><text x="15.7106%" y="318.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (56 samples, 0.94%)</title><rect x="15.8626%" y="324" width="0.9380%" height="15" fill="rgb(235,213,38)" fg:x="947" fg:w="56"/><text x="16.1126%" y="334.50"></text></g><g><title>marg (main.py:43) (10 samples, 0.17%)</title><rect x="16.8509%" y="308" width="0.1675%" height="15" fill="rgb(237,122,38)" fg:x="1006" fg:w="10"/><text x="17.1009%" y="318.50"></text></g><g><title>dag_distro (main.py:58) (44 samples, 0.74%)</title><rect x="16.8007%" y="292" width="0.7370%" height="15" fill="rgb(244,218,35)" fg:x="1003" fg:w="44"/><text x="17.0507%" y="302.50"></text></g><g><title>marg (main.py:45) (30 samples, 0.50%)</title><rect x="17.0352%" y="308" width="0.5025%" height="15" fill="rgb(240,68,47)" fg:x="1017" fg:w="30"/><text x="17.2852%" y="318.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (25 samples, 0.42%)</title><rect x="17.1189%" y="324" width="0.4188%" height="15" fill="rgb(210,16,53)" fg:x="1022" fg:w="25"/><text x="17.3689%" y="334.50"></text></g><g><title>err_ratio (main.py:109) (304 samples, 5.09%)</title><rect x="12.8811%" y="260" width="5.0921%" height="15" fill="rgb(235,124,12)" fg:x="769" fg:w="304"/><text x="13.1311%" y="270.50">err_ra..</text></g><g><title>dagjs (main.py:101) (304 samples, 5.09%)</title><rect x="12.8811%" y="276" width="5.0921%" height="15" fill="rgb(224,169,11)" fg:x="769" fg:w="304"/><text x="13.1311%" y="286.50">dagjs ..</text></g><g><title>js (main.py:89) (13 samples, 0.22%)</title><rect x="17.7554%" y="292" width="0.2178%" height="15" fill="rgb(250,166,2)" fg:x="1060" fg:w="13"/><text x="18.0054%" y="302.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (6 samples, 0.10%)</title><rect x="17.8727%" y="308" width="0.1005%" height="15" fill="rgb(242,216,29)" fg:x="1067" fg:w="6"/><text x="18.1227%" y="318.50"></text></g><g><title>dag_distro (main.py:49) (6 samples, 0.10%)</title><rect x="17.9899%" y="292" width="0.1005%" height="15" fill="rgb(230,116,27)" fg:x="1074" fg:w="6"/><text x="18.2399%" y="302.50"></text></g><g><title>dag_distro (main.py:56) (42 samples, 0.70%)</title><rect x="18.1910%" y="292" width="0.7035%" height="15" fill="rgb(228,99,48)" fg:x="1086" fg:w="42"/><text x="18.4410%" y="302.50"></text></g><g><title>dag_distro (main.py:57) (72 samples, 1.21%)</title><rect x="18.8945%" y="292" width="1.2060%" height="15" fill="rgb(253,11,6)" fg:x="1128" fg:w="72"/><text x="19.1445%" y="302.50"></text></g><g><title>marg (main.py:45) (41 samples, 0.69%)</title><rect x="19.4137%" y="308" width="0.6868%" height="15" fill="rgb(247,143,39)" fg:x="1159" fg:w="41"/><text x="19.6637%" y="318.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (27 samples, 0.45%)</title><rect x="19.6482%" y="324" width="0.4523%" height="15" fill="rgb(236,97,10)" fg:x="1173" fg:w="27"/><text x="19.8982%" y="334.50"></text></g><g><title>dag_distro (main.py:58) (15 samples, 0.25%)</title><rect x="20.1005%" y="292" width="0.2513%" height="15" fill="rgb(233,208,19)" fg:x="1200" fg:w="15"/><text x="20.3505%" y="302.50"></text></g><g><title>marg (main.py:45) (9 samples, 0.15%)</title><rect x="20.2010%" y="308" width="0.1508%" height="15" fill="rgb(216,164,2)" fg:x="1206" fg:w="9"/><text x="20.4510%" y="318.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (8 samples, 0.13%)</title><rect x="20.2178%" y="324" width="0.1340%" height="15" fill="rgb(220,129,5)" fg:x="1207" fg:w="8"/><text x="20.4678%" y="334.50"></text></g><g><title>_minimize_slsqp (scipy/optimize/_slsqp_py.py:524) (788 samples, 13.20%)</title><rect x="7.3367%" y="180" width="13.1993%" height="15" fill="rgb(242,17,10)" fg:x="438" fg:w="788"/><text x="7.5867%" y="190.50">_minimize_slsqp (sci..</text></g><g><title>fun (scipy/optimize/_differentiable_functions.py:394) (787 samples, 13.18%)</title><rect x="7.3534%" y="196" width="13.1826%" height="15" fill="rgb(242,107,0)" fg:x="439" fg:w="787"/><text x="7.6034%" y="206.50">fun (scipy/optimize/..</text></g><g><title>_update_fun (scipy/optimize/_differentiable_functions.py:362) (787 samples, 13.18%)</title><rect x="7.3534%" y="212" width="13.1826%" height="15" fill="rgb(251,28,31)" fg:x="439" fg:w="787"/><text x="7.6034%" y="222.50">_update_fun (scipy/o..</text></g><g><title>__call__ (scipy/_lib/_util.py:603) (787 samples, 13.18%)</title><rect x="7.3534%" y="228" width="13.1826%" height="15" fill="rgb(233,223,10)" fg:x="439" fg:w="787"/><text x="7.6034%" y="238.50">__call__ (scipy/_lib..</text></g><g><title>obj (main.py:125) (787 samples, 13.18%)</title><rect x="7.3534%" y="244" width="13.1826%" height="15" fill="rgb(215,21,27)" fg:x="439" fg:w="787"/><text x="7.6034%" y="254.50">obj (main.py:125)</text></g><g><title>err_ratio (main.py:111) (153 samples, 2.56%)</title><rect x="17.9732%" y="260" width="2.5628%" height="15" fill="rgb(232,23,21)" fg:x="1073" fg:w="153"/><text x="18.2232%" y="270.50">er..</text></g><g><title>dagjs (main.py:101) (153 samples, 2.56%)</title><rect x="17.9732%" y="276" width="2.5628%" height="15" fill="rgb(244,5,23)" fg:x="1073" fg:w="153"/><text x="18.2232%" y="286.50">da..</text></g><g><title>js (main.py:89) (6 samples, 0.10%)</title><rect x="20.4355%" y="292" width="0.1005%" height="15" fill="rgb(226,81,46)" fg:x="1220" fg:w="6"/><text x="20.6855%" y="302.50"></text></g><g><title>dag_distro (main.py:49) (33 samples, 0.55%)</title><rect x="20.8710%" y="356" width="0.5528%" height="15" fill="rgb(247,70,30)" fg:x="1246" fg:w="33"/><text x="21.1210%" y="366.50"></text></g><g><title>__next__ (numpy/lib/_index_tricks_impl.py:709) (10 samples, 0.17%)</title><rect x="21.2563%" y="372" width="0.1675%" height="15" fill="rgb(212,68,19)" fg:x="1269" fg:w="10"/><text x="21.5063%" y="382.50"></text></g><g><title>dag_distro (main.py:51) (7 samples, 0.12%)</title><rect x="21.4405%" y="356" width="0.1173%" height="15" fill="rgb(240,187,13)" fg:x="1280" fg:w="7"/><text x="21.6905%" y="366.50"></text></g><g><title>dag_distro (main.py:56) (456 samples, 7.64%)</title><rect x="21.6750%" y="356" width="7.6382%" height="15" fill="rgb(223,113,26)" fg:x="1294" fg:w="456"/><text x="21.9250%" y="366.50">dag_distro..</text></g><g><title>marg (main.py:42) (32 samples, 0.54%)</title><rect x="33.8191%" y="372" width="0.5360%" height="15" fill="rgb(206,192,2)" fg:x="2019" fg:w="32"/><text x="34.0691%" y="382.50"></text></g><g><title>marg (main.py:43) (64 samples, 1.07%)</title><rect x="34.3551%" y="372" width="1.0720%" height="15" fill="rgb(241,108,4)" fg:x="2051" fg:w="64"/><text x="34.6051%" y="382.50"></text></g><g><title>_sum (numpy/_core/_methods.py:47) (10 samples, 0.17%)</title><rect x="37.3367%" y="388" width="0.1675%" height="15" fill="rgb(247,173,49)" fg:x="2229" fg:w="10"/><text x="37.5867%" y="398.50"></text></g><g><title>dag_distro (main.py:57) (896 samples, 15.01%)</title><rect x="29.3132%" y="356" width="15.0084%" height="15" fill="rgb(224,114,35)" fg:x="1750" fg:w="896"/><text x="29.5632%" y="366.50">dag_distro (main.py:57)</text></g><g><title>marg (main.py:45) (527 samples, 8.83%)</title><rect x="35.4941%" y="372" width="8.8275%" height="15" fill="rgb(245,159,27)" fg:x="2119" fg:w="527"/><text x="35.7441%" y="382.50">marg (main.p..</text></g><g><title>_sum (numpy/_core/_methods.py:49) (407 samples, 6.82%)</title><rect x="37.5042%" y="388" width="6.8174%" height="15" fill="rgb(245,172,44)" fg:x="2239" fg:w="407"/><text x="37.7542%" y="398.50">_sum (num..</text></g><g><title>marg (main.py:42) (28 samples, 0.47%)</title><rect x="44.7739%" y="372" width="0.4690%" height="15" fill="rgb(236,23,11)" fg:x="2673" fg:w="28"/><text x="45.0239%" y="382.50"></text></g><g><title>marg (main.py:43) (28 samples, 0.47%)</title><rect x="45.2429%" y="372" width="0.4690%" height="15" fill="rgb(205,117,38)" fg:x="2701" fg:w="28"/><text x="45.4929%" y="382.50"></text></g><g><title>dag_distro (main.py:58) (303 samples, 5.08%)</title><rect x="44.3216%" y="356" width="5.0754%" height="15" fill="rgb(237,72,25)" fg:x="2646" fg:w="303"/><text x="44.5716%" y="366.50">dag_di..</text></g><g><title>marg (main.py:45) (219 samples, 3.67%)</title><rect x="45.7286%" y="372" width="3.6683%" height="15" fill="rgb(244,70,9)" fg:x="2730" fg:w="219"/><text x="45.9786%" y="382.50">marg..</text></g><g><title>_sum (numpy/_core/_methods.py:49) (170 samples, 2.85%)</title><rect x="46.5494%" y="388" width="2.8476%" height="15" fill="rgb(217,125,39)" fg:x="2779" fg:w="170"/><text x="46.7994%" y="398.50">_s..</text></g><g><title>dag_distro (main.py:59) (13 samples, 0.22%)</title><rect x="49.3970%" y="356" width="0.2178%" height="15" fill="rgb(235,36,10)" fg:x="2949" fg:w="13"/><text x="49.6470%" y="366.50"></text></g><g><title>dag_distro (main.py:60) (26 samples, 0.44%)</title><rect x="49.6147%" y="356" width="0.4355%" height="15" fill="rgb(251,123,47)" fg:x="2962" fg:w="26"/><text x="49.8647%" y="366.50"></text></g><g><title>dag_distro (main.py:64) (15 samples, 0.25%)</title><rect x="50.1005%" y="356" width="0.2513%" height="15" fill="rgb(221,13,13)" fg:x="2991" fg:w="15"/><text x="50.3505%" y="366.50"></text></g><g><title>dag_distro (main.py:65) (7 samples, 0.12%)</title><rect x="50.3518%" y="356" width="0.1173%" height="15" fill="rgb(238,131,9)" fg:x="3006" fg:w="7"/><text x="50.6018%" y="366.50"></text></g><g><title>js (main.py:83) (42 samples, 0.70%)</title><rect x="50.4690%" y="356" width="0.7035%" height="15" fill="rgb(211,50,8)" fg:x="3013" fg:w="42"/><text x="50.7190%" y="366.50"></text></g><g><title>any (numpy/_core/fromnumeric.py:2539) (25 samples, 0.42%)</title><rect x="50.7538%" y="372" width="0.4188%" height="15" fill="rgb(245,182,24)" fg:x="3030" fg:w="25"/><text x="51.0038%" y="382.50"></text></g><g><title>_wrapreduction_any_all (numpy/_core/fromnumeric.py:99) (18 samples, 0.30%)</title><rect x="50.8710%" y="388" width="0.3015%" height="15" fill="rgb(242,14,37)" fg:x="3037" fg:w="18"/><text x="51.1210%" y="398.50"></text></g><g><title>js (main.py:86) (10 samples, 0.17%)</title><rect x="51.1725%" y="356" width="0.1675%" height="15" fill="rgb(246,228,12)" fg:x="3055" fg:w="10"/><text x="51.4225%" y="366.50"></text></g><g><title>js (main.py:87) (9 samples, 0.15%)</title><rect x="51.3400%" y="356" width="0.1508%" height="15" fill="rgb(213,55,15)" fg:x="3065" fg:w="9"/><text x="51.5900%" y="366.50"></text></g><g><title>js (main.py:88) (8 samples, 0.13%)</title><rect x="51.4908%" y="356" width="0.1340%" height="15" fill="rgb(209,9,3)" fg:x="3074" fg:w="8"/><text x="51.7408%" y="366.50"></text></g><g><title>js (main.py:89) (50 samples, 0.84%)</title><rect x="51.6248%" y="356" width="0.8375%" height="15" fill="rgb(230,59,30)" fg:x="3082" fg:w="50"/><text x="51.8748%" y="366.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (15 samples, 0.25%)</title><rect x="52.2111%" y="372" width="0.2513%" height="15" fill="rgb(209,121,21)" fg:x="3117" fg:w="15"/><text x="52.4611%" y="382.50"></text></g><g><title>err_ratio (main.py:106) (1,892 samples, 31.69%)</title><rect x="20.7873%" y="324" width="31.6918%" height="15" fill="rgb(220,109,13)" fg:x="1241" fg:w="1892"/><text x="21.0373%" y="334.50">err_ratio (main.py:106)</text></g><g><title>dagjs (main.py:101) (1,892 samples, 31.69%)</title><rect x="20.7873%" y="340" width="31.6918%" height="15" fill="rgb(232,18,1)" fg:x="1241" fg:w="1892"/><text x="21.0373%" y="350.50">dagjs (main.py:101)</text></g><g><title>dag_distro (main.py:49) (25 samples, 0.42%)</title><rect x="52.6633%" y="356" width="0.4188%" height="15" fill="rgb(215,41,42)" fg:x="3144" fg:w="25"/><text x="52.9133%" y="366.50"></text></g><g><title>dag_distro (main.py:51) (10 samples, 0.17%)</title><rect x="53.1323%" y="356" width="0.1675%" height="15" fill="rgb(224,123,36)" fg:x="3172" fg:w="10"/><text x="53.3823%" y="366.50"></text></g><g><title>dag_distro (main.py:56) (438 samples, 7.34%)</title><rect x="53.4338%" y="356" width="7.3367%" height="15" fill="rgb(240,125,3)" fg:x="3190" fg:w="438"/><text x="53.6838%" y="366.50">dag_distro..</text></g><g><title>marg (main.py:40) (7 samples, 0.12%)</title><rect x="65.2764%" y="372" width="0.1173%" height="15" fill="rgb(205,98,50)" fg:x="3897" fg:w="7"/><text x="65.5264%" y="382.50"></text></g><g><title>marg (main.py:42) (55 samples, 0.92%)</title><rect x="65.3936%" y="372" width="0.9213%" height="15" fill="rgb(205,185,37)" fg:x="3904" fg:w="55"/><text x="65.6436%" y="382.50"></text></g><g><title>marg (main.py:43) (80 samples, 1.34%)</title><rect x="66.3149%" y="372" width="1.3400%" height="15" fill="rgb(238,207,15)" fg:x="3959" fg:w="80"/><text x="66.5649%" y="382.50"></text></g><g><title>dag_distro (main.py:57) (919 samples, 15.39%)</title><rect x="60.7705%" y="356" width="15.3936%" height="15" fill="rgb(213,199,42)" fg:x="3628" fg:w="919"/><text x="61.0205%" y="366.50">dag_distro (main.py:57)</text></g><g><title>marg (main.py:45) (506 samples, 8.48%)</title><rect x="67.6884%" y="372" width="8.4757%" height="15" fill="rgb(235,201,11)" fg:x="4041" fg:w="506"/><text x="67.9384%" y="382.50">marg (main.p..</text></g><g><title>_sum (numpy/_core/_methods.py:49) (397 samples, 6.65%)</title><rect x="69.5142%" y="388" width="6.6499%" height="15" fill="rgb(207,46,11)" fg:x="4150" fg:w="397"/><text x="69.7642%" y="398.50">_sum (num..</text></g><g><title>marg (main.py:42) (19 samples, 0.32%)</title><rect x="76.6834%" y="372" width="0.3183%" height="15" fill="rgb(241,35,35)" fg:x="4578" fg:w="19"/><text x="76.9334%" y="382.50"></text></g><g><title>marg (main.py:43) (40 samples, 0.67%)</title><rect x="77.0017%" y="372" width="0.6700%" height="15" fill="rgb(243,32,47)" fg:x="4597" fg:w="40"/><text x="77.2517%" y="382.50"></text></g><g><title>dag_distro (main.py:58) (286 samples, 4.79%)</title><rect x="76.1642%" y="356" width="4.7906%" height="15" fill="rgb(247,202,23)" fg:x="4547" fg:w="286"/><text x="76.4142%" y="366.50">dag_di..</text></g><g><title>marg (main.py:45) (193 samples, 3.23%)</title><rect x="77.7219%" y="372" width="3.2328%" height="15" fill="rgb(219,102,11)" fg:x="4640" fg:w="193"/><text x="77.9719%" y="382.50">mar..</text></g><g><title>_sum (numpy/_core/_methods.py:49) (151 samples, 2.53%)</title><rect x="78.4255%" y="388" width="2.5293%" height="15" fill="rgb(243,110,44)" fg:x="4682" fg:w="151"/><text x="78.6755%" y="398.50">_s..</text></g><g><title>dag_distro (main.py:59) (16 samples, 0.27%)</title><rect x="80.9548%" y="356" width="0.2680%" height="15" fill="rgb(222,74,54)" fg:x="4833" fg:w="16"/><text x="81.2048%" y="366.50"></text></g><g><title>dag_distro (main.py:60) (17 samples, 0.28%)</title><rect x="81.2228%" y="356" width="0.2848%" height="15" fill="rgb(216,99,12)" fg:x="4849" fg:w="17"/><text x="81.4728%" y="366.50"></text></g><g><title>dag_distro (main.py:64) (22 samples, 0.37%)</title><rect x="81.5075%" y="356" width="0.3685%" height="15" fill="rgb(226,22,26)" fg:x="4866" fg:w="22"/><text x="81.7575%" y="366.50"></text></g><g><title>dag_distro (main.py:65) (11 samples, 0.18%)</title><rect x="81.8760%" y="356" width="0.1843%" height="15" fill="rgb(217,163,10)" fg:x="4888" fg:w="11"/><text x="82.1260%" y="366.50"></text></g><g><title>_wrapreduction_any_all (numpy/_core/fromnumeric.py:88) (6 samples, 0.10%)</title><rect x="82.4456%" y="388" width="0.1005%" height="15" fill="rgb(213,25,53)" fg:x="4922" fg:w="6"/><text x="82.6956%" y="398.50"></text></g><g><title>js (main.py:83) (48 samples, 0.80%)</title><rect x="82.0603%" y="356" width="0.8040%" height="15" fill="rgb(252,105,26)" fg:x="4899" fg:w="48"/><text x="82.3103%" y="366.50"></text></g><g><title>any (numpy/_core/fromnumeric.py:2539) (31 samples, 0.52%)</title><rect x="82.3451%" y="372" width="0.5193%" height="15" fill="rgb(220,39,43)" fg:x="4916" fg:w="31"/><text x="82.5951%" y="382.50"></text></g><g><title>_wrapreduction_any_all (numpy/_core/fromnumeric.py:99) (16 samples, 0.27%)</title><rect x="82.5963%" y="388" width="0.2680%" height="15" fill="rgb(229,68,48)" fg:x="4931" fg:w="16"/><text x="82.8463%" y="398.50"></text></g><g><title>js (main.py:86) (9 samples, 0.15%)</title><rect x="82.8643%" y="356" width="0.1508%" height="15" fill="rgb(252,8,32)" fg:x="4947" fg:w="9"/><text x="83.1143%" y="366.50"></text></g><g><title>js (main.py:87) (9 samples, 0.15%)</title><rect x="83.0151%" y="356" width="0.1508%" height="15" fill="rgb(223,20,43)" fg:x="4956" fg:w="9"/><text x="83.2651%" y="366.50"></text></g><g><title>js (main.py:89) (77 samples, 1.29%)</title><rect x="83.2496%" y="356" width="1.2898%" height="15" fill="rgb(229,81,49)" fg:x="4970" fg:w="77"/><text x="83.4996%" y="366.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (15 samples, 0.25%)</title><rect x="84.2881%" y="372" width="0.2513%" height="15" fill="rgb(236,28,36)" fg:x="5032" fg:w="15"/><text x="84.5381%" y="382.50"></text></g><g><title>err_ratio (main.py:109) (1,913 samples, 32.04%)</title><rect x="52.5126%" y="324" width="32.0436%" height="15" fill="rgb(249,185,26)" fg:x="3135" fg:w="1913"/><text x="52.7626%" y="334.50">err_ratio (main.py:109)</text></g><g><title>dagjs (main.py:101) (1,911 samples, 32.01%)</title><rect x="52.5461%" y="340" width="32.0101%" height="15" fill="rgb(249,174,33)" fg:x="3137" fg:w="1911"/><text x="52.7961%" y="350.50">dagjs (main.py:101)</text></g><g><title>dag_distro (main.py:49) (19 samples, 0.32%)</title><rect x="84.6064%" y="356" width="0.3183%" height="15" fill="rgb(233,201,37)" fg:x="5051" fg:w="19"/><text x="84.8564%" y="366.50"></text></g><g><title>dag_distro (main.py:51) (7 samples, 0.12%)</title><rect x="84.9246%" y="356" width="0.1173%" height="15" fill="rgb(221,78,26)" fg:x="5070" fg:w="7"/><text x="85.1746%" y="366.50"></text></g><g><title>dag_distro (main.py:56) (207 samples, 3.47%)</title><rect x="85.0754%" y="356" width="3.4673%" height="15" fill="rgb(250,127,30)" fg:x="5079" fg:w="207"/><text x="85.3254%" y="366.50">dag..</text></g><g><title>marg (main.py:40) (6 samples, 0.10%)</title><rect x="91.1055%" y="372" width="0.1005%" height="15" fill="rgb(230,49,44)" fg:x="5439" fg:w="6"/><text x="91.3555%" y="382.50"></text></g><g><title>marg (main.py:42) (19 samples, 0.32%)</title><rect x="91.2060%" y="372" width="0.3183%" height="15" fill="rgb(229,67,23)" fg:x="5445" fg:w="19"/><text x="91.4560%" y="382.50"></text></g><g><title>marg (main.py:43) (38 samples, 0.64%)</title><rect x="91.5243%" y="372" width="0.6365%" height="15" fill="rgb(249,83,47)" fg:x="5464" fg:w="38"/><text x="91.7743%" y="382.50"></text></g><g><title>dag_distro (main.py:57) (412 samples, 6.90%)</title><rect x="88.5427%" y="356" width="6.9012%" height="15" fill="rgb(215,43,3)" fg:x="5286" fg:w="412"/><text x="88.7927%" y="366.50">dag_distr..</text></g><g><title>marg (main.py:45) (193 samples, 3.23%)</title><rect x="92.2111%" y="372" width="3.2328%" height="15" fill="rgb(238,154,13)" fg:x="5505" fg:w="193"/><text x="92.4611%" y="382.50">mar..</text></g><g><title>_sum (numpy/_core/_methods.py:49) (151 samples, 2.53%)</title><rect x="92.9146%" y="388" width="2.5293%" height="15" fill="rgb(219,56,2)" fg:x="5547" fg:w="151"/><text x="93.1646%" y="398.50">_s..</text></g><g><title>marg (main.py:42) (15 samples, 0.25%)</title><rect x="95.6114%" y="372" width="0.2513%" height="15" fill="rgb(233,0,4)" fg:x="5708" fg:w="15"/><text x="95.8614%" y="382.50"></text></g><g><title>marg (main.py:43) (26 samples, 0.44%)</title><rect x="95.8626%" y="372" width="0.4355%" height="15" fill="rgb(235,30,7)" fg:x="5723" fg:w="26"/><text x="96.1126%" y="382.50"></text></g><g><title>dag_distro (main.py:58) (156 samples, 2.61%)</title><rect x="95.4439%" y="356" width="2.6131%" height="15" fill="rgb(250,79,13)" fg:x="5698" fg:w="156"/><text x="95.6939%" y="366.50">da..</text></g><g><title>marg (main.py:45) (103 samples, 1.73%)</title><rect x="96.3317%" y="372" width="1.7253%" height="15" fill="rgb(211,146,34)" fg:x="5751" fg:w="103"/><text x="96.5817%" y="382.50"></text></g><g><title>_sum (numpy/_core/_methods.py:49) (79 samples, 1.32%)</title><rect x="96.7337%" y="388" width="1.3233%" height="15" fill="rgb(228,22,38)" fg:x="5775" fg:w="79"/><text x="96.9837%" y="398.50"></text></g><g><title>dag_distro (main.py:60) (15 samples, 0.25%)</title><rect x="98.1240%" y="356" width="0.2513%" height="15" fill="rgb(235,168,5)" fg:x="5858" fg:w="15"/><text x="98.3740%" y="366.50"></text></g><g><title>dag_distro (main.py:64) (15 samples, 0.25%)</title><rect x="98.3752%" y="356" width="0.2513%" height="15" fill="rgb(221,155,16)" fg:x="5873" fg:w="15"/><text x="98.6252%" y="366.50"></text></g><g><title>dag_distro (main.py:65) (8 samples, 0.13%)</title><rect x="98.6265%" y="356" width="0.1340%" height="15" fill="rgb(215,215,53)" fg:x="5888" fg:w="8"/><text x="98.8765%" y="366.50"></text></g><g><title>js (main.py:83) (21 samples, 0.35%)</title><rect x="98.7605%" y="356" width="0.3518%" height="15" fill="rgb(223,4,10)" fg:x="5896" fg:w="21"/><text x="99.0105%" y="366.50"></text></g><g><title>any (numpy/_core/fromnumeric.py:2539) (13 samples, 0.22%)</title><rect x="98.8945%" y="372" width="0.2178%" height="15" fill="rgb(234,103,6)" fg:x="5904" fg:w="13"/><text x="99.1445%" y="382.50"></text></g><g><title>_wrapreduction_any_all (numpy/_core/fromnumeric.py:99) (10 samples, 0.17%)</title><rect x="98.9447%" y="388" width="0.1675%" height="15" fill="rgb(227,97,0)" fg:x="5907" fg:w="10"/><text x="99.1947%" y="398.50"></text></g><g><title>js (main.py:86) (7 samples, 0.12%)</title><rect x="99.1122%" y="356" width="0.1173%" height="15" fill="rgb(234,150,53)" fg:x="5917" fg:w="7"/><text x="99.3622%" y="366.50"></text></g><g><title>js (main.py:88) (7 samples, 0.12%)</title><rect x="99.2797%" y="356" width="0.1173%" height="15" fill="rgb(228,201,54)" fg:x="5927" fg:w="7"/><text x="99.5297%" y="366.50"></text></g><g><title>err_ratio (main.py:111) (910 samples, 15.24%)</title><rect x="84.5561%" y="324" width="15.2429%" height="15" fill="rgb(222,22,37)" fg:x="5048" fg:w="910"/><text x="84.8061%" y="334.50">err_ratio (main.py:111)</text></g><g><title>dagjs (main.py:101) (910 samples, 15.24%)</title><rect x="84.5561%" y="340" width="15.2429%" height="15" fill="rgb(237,53,32)" fg:x="5048" fg:w="910"/><text x="84.8061%" y="350.50">dagjs (main.py:101)</text></g><g><title>js (main.py:89) (24 samples, 0.40%)</title><rect x="99.3970%" y="356" width="0.4020%" height="15" fill="rgb(233,25,53)" fg:x="5934" fg:w="24"/><text x="99.6470%" y="366.50"></text></g><g><title>obj (main.py:125) (4,724 samples, 79.13%)</title><rect x="20.7370%" y="308" width="79.1290%" height="15" fill="rgb(210,40,34)" fg:x="1238" fg:w="4724"/><text x="20.9870%" y="318.50">obj (main.py:125)</text></g><g><title>__call__ (scipy/_lib/_util.py:603) (4,726 samples, 79.16%)</title><rect x="20.7203%" y="292" width="79.1625%" height="15" fill="rgb(241,220,44)" fg:x="1237" fg:w="4726"/><text x="20.9703%" y="302.50">__call__ (scipy/_lib/_util.py:603)</text></g><g><title>_minimize_slsqp (scipy/optimize/_slsqp_py.py:528) (4,738 samples, 79.36%)</title><rect x="20.5360%" y="180" width="79.3635%" height="15" fill="rgb(235,28,35)" fg:x="1226" fg:w="4738"/><text x="20.7860%" y="190.50">_minimize_slsqp (scipy/optimize/_slsqp_py.py:528)</text></g><g><title>grad (scipy/optimize/_differentiable_functions.py:400) (4,738 samples, 79.36%)</title><rect x="20.5360%" y="196" width="79.3635%" height="15" fill="rgb(210,56,17)" fg:x="1226" fg:w="4738"/><text x="20.7860%" y="206.50">grad (scipy/optimize/_differentiable_functions.py:400)</text></g><g><title>_update_grad (scipy/optimize/_differentiable_functions.py:375) (4,738 samples, 79.36%)</title><rect x="20.5360%" y="212" width="79.3635%" height="15" fill="rgb(224,130,29)" fg:x="1226" fg:w="4738"/><text x="20.7860%" y="222.50">_update_grad (scipy/optimize/_differentiable_functions.py:375)</text></g><g><title>__call__ (scipy/optimize/_differentiable_functions.py:41) (4,737 samples, 79.35%)</title><rect x="20.5528%" y="228" width="79.3467%" height="15" fill="rgb(235,212,8)" fg:x="1227" fg:w="4737"/><text x="20.8028%" y="238.50">__call__ (scipy/optimize/_differentiable_functions.py:41)</text></g><g><title>approx_derivative (scipy/optimize/_numdiff.py:595) (4,733 samples, 79.28%)</title><rect x="20.6198%" y="244" width="79.2797%" height="15" fill="rgb(223,33,50)" fg:x="1231" fg:w="4733"/><text x="20.8698%" y="254.50">approx_derivative (scipy/optimize/_numdiff.py:595)</text></g><g><title>_dense_difference (scipy/optimize/_numdiff.py:686) (4,733 samples, 79.28%)</title><rect x="20.6198%" y="260" width="79.2797%" height="15" fill="rgb(219,149,13)" fg:x="1231" fg:w="4733"/><text x="20.8698%" y="270.50">_dense_difference (scipy/optimize/_numdiff.py:686)</text></g><g><title>__call__ (scipy/optimize/_numdiff.py:879) (4,729 samples, 79.21%)</title><rect x="20.6868%" y="276" width="79.2127%" height="15" fill="rgb(250,156,29)" fg:x="1235" fg:w="4729"/><text x="20.9368%" y="286.50">__call__ (scipy/optimize/_numdiff.py:879)</text></g><g><title>franken_test (main.py:186) (5,961 samples, 99.85%)</title><rect x="0.0670%" y="132" width="99.8492%" height="15" fill="rgb(216,193,19)" fg:x="4" fg:w="5961"/><text x="0.3170%" y="142.50">franken_test (main.py:186)</text></g><g><title>max_err_ratio (main.py:136) (5,952 samples, 99.70%)</title><rect x="0.2178%" y="148" width="99.6985%" height="15" fill="rgb(216,135,14)" fg:x="13" fg:w="5952"/><text x="0.4678%" y="158.50">max_err_ratio (main.py:136)</text></g><g><title>minimize (scipy/optimize/_minimize.py:796) (5,952 samples, 99.70%)</title><rect x="0.2178%" y="164" width="99.6985%" height="15" fill="rgb(241,47,5)" fg:x="13" fg:w="5952"/><text x="0.4678%" y="174.50">minimize (scipy/optimize/_minimize.py:796)</text></g><g><title>all (5,970 samples, 100%)</title><rect x="0.0000%" y="52" width="100.0000%" height="15" fill="rgb(233,42,35)" fg:x="0" fg:w="5970"/><text x="0.2500%" y="62.50"></text></g><g><title>process 4277:&quot;&quot; (5,970 samples, 100.00%)</title><rect x="0.0000%" y="68" width="100.0000%" height="15" fill="rgb(231,13,6)" fg:x="0" fg:w="5970"/><text x="0.2500%" y="78.50">process 4277:&quot;&quot;</text></g><g><title>process 4281:&quot;/home/xela/codefornow/natlats/.venv/bin/python3 main.py&quot; (5,970 samples, 100.00%)</title><rect x="0.0000%" y="84" width="100.0000%" height="15" fill="rgb(207,181,40)" fg:x="0" fg:w="5970"/><text x="0.2500%" y="94.50">process 4281:&quot;/home/xela/codefornow/natlats/.venv/bin/python3 main.py&quot;</text></g><g><title>&lt;module&gt; (main.py:215) (5,966 samples, 99.93%)</title><rect x="0.0670%" y="100" width="99.9330%" height="15" fill="rgb(254,173,49)" fg:x="4" fg:w="5966"/><text x="0.3170%" y="110.50">&lt;module&gt; (main.py:215)</text></g><g><title>search_franken (main.py:208) (5,966 samples, 99.93%)</title><rect x="0.0670%" y="116" width="99.9330%" height="15" fill="rgb(221,1,38)" fg:x="4" fg:w="5966"/><text x="0.3170%" y="126.50">search_franken (main.py:208)</text></g></svg></svg>
